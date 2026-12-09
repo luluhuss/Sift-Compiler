@@ -1,0 +1,6 @@
+analysis data
+let score = 90
+if score > 60 then
+show "passed"
+done
+end
