@@ -1,104 +1,212 @@
+"""Sift SLR(1) parser driver.
+
+Uses the project's ACTION/GOTO tables and returns structured results for Streamlit.
+"""
 from contextlib import redirect_stdout
 from io import StringIO
 
-# The table file prints its details when it is imported, so hide that output here.
+# Hide the diagnostic table output when importing parser_tables into the GUI.
 with redirect_stdout(StringIO()):
-    from parser_tables import action_table, goto_table, productions
+    from parser_tables import productions, action_table, goto_table
 
 from parser_connection import scanner_to_parser_tokens
 
 
-def parse_tokens(tokens):
-    stack = [0]
-    tree_stack = []
+class Node:
+    """A node in the parse tree."""
+    def __init__(self, symbol, children=None):
+        self.symbol = symbol
+        self.children = children if children is not None else []
+
+
+def print_parse_tree(node, level=0):
+    """Print a parse tree as indented text (useful when running this file directly)."""
+    if node is None:
+        return
+    print("  " * level + node.symbol)
+    for child in node.children:
+        print_parse_tree(child, level + 1)
+
+
+def print_tree(node, level=0):
+    """Compatibility helper for the existing app.py import."""
+    if node is None:
+        return
+    if isinstance(node, dict):
+        print("  " * level + node["name"])
+        for child in node["children"]:
+            print_tree(child, level + 1)
+    else:
+        print_parse_tree(node, level)
+
+
+def _node_to_dict(node):
+    """Convert Node objects to the dictionary format used by the Streamlit GUI."""
+    if node is None:
+        return None
+    return {
+        "name": node.symbol,
+        "children": [_node_to_dict(child) for child in node.children]
+    }
+
+
+def parse(tokens):
+    """Parse parser tokens and return success, trace, tree, and first error."""
+    if not tokens:
+        return {
+            "success": False,
+            "trace": [],
+            "tree": None,
+            "error": "Syntax error: no input tokens were provided."
+        }
+
+    # Do not modify the token list supplied by the caller.
+    input_tokens = [dict(token) for token in tokens]
+    if input_tokens[-1].get("type") != "$":
+        last_line = input_tokens[-1].get("line", 1)
+        input_tokens.append({"type": "$", "lexeme": "$", "line": last_line})
+
+    state_stack = [0]
+    symbol_stack = []
+    node_stack = []
     trace = []
     position = 0
     step = 1
 
-    while position < len(tokens):
-        state = stack[-1]
-        token = tokens[position]
-        symbol = token["type"]
-        action = action_table.get(state, {}).get(symbol)
+    while True:
+        # Reaching the end unexpectedly should be reported, not crash the parser.
+        if position >= len(input_tokens):
+            return {
+                "success": False,
+                "trace": trace,
+                "tree": None,
+                "error": "Syntax error: input ended before the parser accepted the program."
+            }
+
+        current_state = state_stack[-1]
+        current_token = input_tokens[position]
+        token_type = current_token.get("type", "UNKNOWN")
+        action = action_table.get(current_state, {}).get(token_type)
+
+        stack_view = [0]
+        for symbol, state in zip(symbol_stack, state_stack[1:]):
+            stack_view.extend([symbol, state])
+        remaining_input = " ".join(
+            token.get("type", "UNKNOWN") for token in input_tokens[position:]
+        )
 
         trace.append({
             "Step": step,
-            "Stack": str(stack),
-            "Input": " ".join(t["type"] for t in tokens[position:]),
-            "Action": action if action else "error"
+            "Stack": str(stack_view),
+            "Input": remaining_input,
+            "Action": action if action is not None else "error"
         })
         step += 1
 
-        if action and action.startswith("shift"):
+        if action == "accept":
+            tree = node_stack[-1] if node_stack else None
+            return {
+                "success": True,
+                "trace": trace,
+                "tree": _node_to_dict(tree),
+                "error": None
+            }
+
+        if action is None:
+            expected = sorted(action_table.get(current_state, {}).keys())
+            expected_text = ", ".join(expected) if expected else "no valid token"
+            found = current_token.get("lexeme", token_type)
+            line = current_token.get("line", 1)
+            return {
+                "success": False,
+                "trace": trace,
+                "tree": None,
+                "error": (
+                    f"Line {line}: I expected {expected_text}, "
+                    f"but found {found}."
+                )
+            }
+
+        if action.startswith("shift"):
             next_state = int(action.split()[1])
-            stack.append(symbol)
-            stack.append(next_state)
-            tree_stack.append({"name": token["lexeme"], "children": []})
+            lexeme = current_token.get("lexeme", token_type)
+            node_stack.append(Node(f"{token_type} ({lexeme})"))
+            symbol_stack.append(token_type)
+            state_stack.append(next_state)
             position += 1
 
-        elif action and action.startswith("reduce"):
-            rule_number = int(action.split()[1])
-            lhs, rhs = productions[rule_number]
+        elif action.startswith("reduce"):
+            production_number = int(action.split()[1])
+            lhs, rhs = productions[production_number]
             children = []
 
             for _ in rhs:
-                stack.pop()
-                stack.pop()
-                children.insert(0, tree_stack.pop())
+                if not state_stack or not symbol_stack or not node_stack:
+                    return {
+                        "success": False,
+                        "trace": trace,
+                        "tree": None,
+                        "error": "Parser error: invalid stack during reduction."
+                    }
+                state_stack.pop()
+                symbol_stack.pop()
+                children.insert(0, node_stack.pop())
 
-            tree_stack.append({"name": lhs, "children": children})
-            next_state = goto_table[stack[-1]][lhs]
-            stack.append(lhs)
-            stack.append(next_state)
+            node_stack.append(Node(lhs, children))
+            symbol_stack.append(lhs)
 
-        elif action == "accept":
-            tree = tree_stack[-1] if tree_stack else None
-            return {"success": True, "trace": trace, "tree": tree, "error": None}
+            next_state = goto_table.get(state_stack[-1], {}).get(lhs)
+            if next_state is None:
+                return {
+                    "success": False,
+                    "trace": trace,
+                    "tree": None,
+                    "error": f"Parser error: missing GOTO entry for state {state_stack[-1]} and {lhs}."
+                }
+            state_stack.append(next_state)
 
         else:
-            expected = sorted(action_table.get(state, {}).keys())
-            expected_text = ", ".join(expected) if expected else "no valid token"
-            error_message = (
-                f"Line {token['line']}: I expected {expected_text}, "
-                f"but found {token['lexeme']}."
-            )
-            return {"success": False, "trace": trace, "tree": None, "error": error_message}
-
-    return {"success": False, "trace": trace, "tree": None,
-            "error": "Syntax error: input ended before the parser accepted the program."}
+            return {
+                "success": False,
+                "trace": trace,
+                "tree": None,
+                "error": f"Parser error: unsupported ACTION entry '{action}'."
+            }
 
 
 def parse_source(source):
+    """Run the scanner-to-parser connection, then parse the resulting tokens."""
     tokens, errors = scanner_to_parser_tokens(source)
     if errors:
-        messages = [f"Line {e['line']}: {e['message']}" for e in errors]
-        return {"success": False, "trace": [], "tree": None,
-                "error": "\n".join(messages)}
-    return parse_tokens(tokens)
-
-
-def print_tree(node, level=0):
-    if node is None:
-        return
-    print("  " * level + node["name"])
-    for child in node["children"]:
-        print_tree(child, level + 1)
+        messages = [f"Line {error['line']}: {error['message']}" for error in errors]
+        return {
+            "success": False,
+            "trace": [],
+            "tree": None,
+            "error": "\n".join(messages)
+        }
+    return parse(tokens)
 
 
 if __name__ == "__main__":
-    source = '''analysis report
+    sample = '''analysis report
 show "hello"
 end'''
-    result = parse_source(source)
-
-    print("Trace Table:")
+    result = parse_source(sample)
+    print("Parsing Trace:")
     print("Step | Stack | Input | Action")
     for row in result["trace"]:
         print(row["Step"], "|", row["Stack"], "|", row["Input"], "|", row["Action"])
 
     if result["success"]:
-        print("\nParsing successful")
-        print("Parse Tree:")
-        print_tree(result["tree"])
+        print("\nParsing successful!")
+        print("\nParse Tree:")
+        def print_tree_dict(node, level=0):
+            if node is None:
+                return
+            print("  " * level + node["name"])
+            for child in node["children"]:
+                print_tree_dict(child, level + 1)
+        print_tree_dict(result["tree"])
     else:
         print("\n" + result["error"])
