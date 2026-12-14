@@ -14,9 +14,10 @@ from parser_connection import scanner_to_parser_tokens
 
 class Node:
     """A node in the parse tree."""
-    def __init__(self, symbol, children=None):
+    def __init__(self, symbol, children=None, line=1):
         self.symbol = symbol
         self.children = children if children is not None else []
+        self.line = line
 
 
 def print_parse_tree(node, level=0):
@@ -46,6 +47,7 @@ def _node_to_dict(node):
         return None
     return {
         "name": node.symbol,
+        "line": node.line,
         "children": [_node_to_dict(child) for child in node.children]
     }
 
@@ -130,7 +132,7 @@ def parse(tokens):
         if action.startswith("shift"):
             next_state = int(action.split()[1])
             lexeme = current_token.get("lexeme", token_type)
-            node_stack.append(Node(f"{token_type} ({lexeme})"))
+            node_stack.append(Node(f"{token_type} ({lexeme})", line=current_token.get("line", 1)))
             symbol_stack.append(token_type)
             state_stack.append(next_state)
             position += 1
@@ -152,7 +154,8 @@ def parse(tokens):
                 symbol_stack.pop()
                 children.insert(0, node_stack.pop())
 
-            node_stack.append(Node(lhs, children))
+            node_line = next((child.line for child in children if child is not None), 1)
+            node_stack.append(Node(lhs, children, line=node_line))
             symbol_stack.append(lhs)
 
             next_state = goto_table.get(state_stack[-1], {}).get(lhs)

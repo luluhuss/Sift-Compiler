@@ -3,6 +3,7 @@ import pandas as pd
 import streamlit as st
 from scanner import SiftScanner
 from parser_driver import parse_source, print_tree
+from checker import check_program
 
 st.set_page_config(page_title="Sift", layout="wide")
 st.title("Sift")
@@ -79,12 +80,23 @@ if st.button("Run"):
             st.write(parse_result["error"])
 
     with tab_sym:
+        st.subheader("Scanner identifiers")
         st.write("Total identifiers:", len(scanner.symbol_table))
         st.dataframe(
             pd.DataFrame(list(scanner.symbol_table.items()),
                          columns=["Identifier", "First line"]),
             use_container_width=True, hide_index=True
         )
+        if parse_result and parse_result["success"]:
+            semantic_result = check_program(parse_result["tree"])
+            st.subheader("Semantic Symbol Table")
+            symbols = semantic_result["symbol_table"].all_visible_symbols()
+            rows = [
+                {"Name": sym.name, "Kind": sym.kind, "Type": sym.data_type,
+                 "Scope": sym.scope, "Declaration line": sym.line}
+                for sym in symbols.values()
+            ]
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
     with tab_err:
         if scanner.errors:
@@ -92,6 +104,13 @@ if st.button("Run"):
                 st.write(f"Line {error['line']}: {error['message']}")
         elif parse_result and not parse_result["success"]:
             st.write(parse_result["error"])
+        elif parse_result and parse_result["success"]:
+            semantic_result = check_program(parse_result["tree"])
+            if semantic_result["success"]:
+                st.success("No semantic scope/name errors")
+            else:
+                for error in semantic_result["errors"]:
+                    st.error(f"Line {error['line']}: {error['message']}")
         else:
             st.write("No errors")
 
