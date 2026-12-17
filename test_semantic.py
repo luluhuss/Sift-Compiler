@@ -6,9 +6,11 @@ from type_checker import check_types
 
 source = """
 analysis report
-IF 10 > "hello" THEN
-    LET x = 20
-DONE
+LOAD sales FROM "sales.csv" WITH (
+    age number,
+    name text
+)
+SHOW mean(sales.name)
 end
 """
 
