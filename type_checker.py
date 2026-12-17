@@ -1,186 +1,258 @@
 class TypeChecker:
+
     def __init__(self, symbol_table):
         self.symbol_table = symbol_table
         self.errors = []
         self.variable_scopes = [{}]
 
-    def _error(self, message, line=1):
+    def _error(self, message, line):
         self.errors.append({
-            "line": line,
-            "message": message
+            "message": message,
+            "line": line
         })
 
-    def _line(self, node):
-        return node.get("line", 1) if node else 1
-
-    def _children(self, node):
-        return node.get("children", []) if isinstance(node, dict) else []
-
-    def _name(self, node):
-        return node.get("name", "") if node else ""
-
     def _lexeme(self, node):
-        name = self._name(node)
-
-        if " (" in name:
-            return name.rsplit(" (", 1)[1].rstrip(")")
-
+        name = node.get("name", "")
+        if "(" in name and ")" in name:
+            return name.split("(", 1)[1].rsplit(")", 1)[0]
         return name
 
-    def _is_declared(self, variable):
-        for scope in reversed(self.variable_scopes):
-            if variable in scope:
-                return True
+    def _line(self, node):
+        return node.get("line", 0)
 
-        symbol = self.symbol_table.lookup(variable)
+    def _expression_type(self, node, table_name=None):
 
-        return symbol is not None and symbol.kind == "variable"
-
-    def _lookup_type(self, variable):
-        for scope in reversed(self.variable_scopes):
-            if variable in scope:
-                return scope[variable]
-
-        symbol = self.symbol_table.lookup(variable)
-
-        if symbol and symbol.kind == "variable":
-            return symbol.data_type
-
-        return "unknown"
-
-    def _expression_type(self, node):
-        if not node:
+        if not isinstance(node, dict):
             return "unknown"
 
-        name = self._name(node)
-        children = self._children(node)
+        name = node.get("name", "")
+        children = node.get("children", [])
 
-        if name.startswith("NUMLIT ("):
+        if name.startswith("NUMLIT"):
             return "number"
 
-        if name.startswith("STRLIT ("):
+        if name.startswith("STRLIT"):
             return "text"
 
         if name.startswith("ID ("):
             variable = self._lexeme(node)
 
-            if not self._is_declared(variable):
+            if table_name:
+                column = self.symbol_table.lookup_column(
+                    table_name, variable
+                )
+                if column:
+                    return column.data_type
+
+            for scope in reversed(self.variable_scopes):
+                if variable in scope:
+                    return scope[variable]
+
+            return "unknown"
+
+        if name == "factor":
+
+            # Handle expressions inside parentheses
+            if (
+                len(children) == 3
+                and children[0].get("name", "").startswith("( ")
+            ):
+                return self._expression_type(
+                    children[1], table_name
+                )
+
+            # Rule 5: Aggregate functions
+            if len(children) == 6:
+                function = self._lexeme(children[0])
+                table = self._lexeme(children[2])
+                column_name = self._lexeme(children[4])
+
+                column = self.symbol_table.lookup_column(
+                    table, column_name
+                )
+
+                if function in ("mean", "sum", "min", "max"):
+                    if column and column.data_type != "number":
+                        self._error(
+                            f"Function '{function}' requires a numeric column.",
+                            self._line(node)
+                        )
+                        return "unknown"
+
+                    return "number"
+
+            # Check count() argument
+            if len(children) == 4:
+                function = self._lexeme(children[0])
+                table = self._lexeme(children[2])
+
+                if function == "count":
+                    table_symbol = self.symbol_table.lookup(table)
+
+                    if (
+                        table_symbol is None
+                        or table_symbol.kind != "table"
+                    ):
+                        self._error(
+                            "Function 'count' requires a valid table name.",
+                            self._line(node)
+                        )
+                        return "unknown"
+
+                    return "number"
+
+        if len(children) == 1:
+            return self._expression_type(children[0], table_name)
+
+        # Rule 4: Text concatenation using +
+        if len(children) == 3:
+            left = self._expression_type(children[0], table_name)
+            operator = self._lexeme(children[1])
+            right = self._expression_type(children[2], table_name)
+
+            if operator == "+":
+                if left == "text" or right == "text":
+                    return "text"
+                return "number"
+
+            if left != "number" or right != "number":
                 self._error(
-                    f"Variable '{variable}' is not declared.",
+                    "Arithmetic operations require numeric values.",
                     self._line(node)
                 )
                 return "unknown"
 
-            return self._lookup_type(variable)
-
-        if len(children) == 3 and self._name(children[0]).startswith("("):
-            return self._expression_type(children[1])
-
-        if len(children) == 3:
-            left_type = self._expression_type(children[0])
-            operator = self._name(children[1]).split("(")[0].strip()
-            right_type = self._expression_type(children[2])
-
-            if operator in {"+", "-", "*", "/"}:
-                if "unknown" in {left_type, right_type}:
-                    return "unknown"
-
-                if left_type != "number" or right_type != "number":
-                    self._error(
-                        "Arithmetic operations require number values.",
-                        self._line(node)
-                    )
-                    return "unknown"
-
-                return "number"
-
-        if len(children) == 1:
-            return self._expression_type(children[0])
+            return "number"
 
         return "unknown"
 
-    def _check_condition(self, condition):
-        children = self._children(condition)
+    # Rule 7: Check condition types
+    def _check_condition(self, condition, table_name=None):
 
-        if len(children) != 3:
-            return
+        children = condition.get("children", [])
 
-        left_type = self._expression_type(children[0])
-        right_type = self._expression_type(children[2])
+        if len(children) == 3:
+            left = self._expression_type(children[0], table_name)
+            operator = self._lexeme(children[1])
+            right = self._expression_type(children[2], table_name)
 
-        if "unknown" in {left_type, right_type}:
-            return
+            if left == "unknown" or right == "unknown":
+                return
 
-        if left_type != right_type:
-            self._error(
-                "Comparison requires values of compatible types.",
-                self._line(condition)
-            )
+            if left != right:
+                self._error(
+                    "Comparison requires values of compatible types.",
+                    self._line(condition)
+                )
+                return
 
-    def _check_block(self, statements):
+            if (
+                left == "text"
+                and operator in ("<", ">", "<=", ">=")
+            ):
+                self._error(
+                    "Text values can only be compared using == or !=.",
+                    self._line(condition)
+                )
+
+    def _check_block(self, node):
         self.variable_scopes.append({})
-        self._check_statements(statements)
+        self._check_statements(node)
         self.variable_scopes.pop()
 
     def _check_statements(self, node):
-        if not node:
+
+        if not isinstance(node, dict):
             return
 
-        name = self._name(node)
-        children = self._children(node)
+        children = node.get("children", [])
+        first = node.get("name", "")
 
-        if name == "stmts":
+        if first.startswith("stmts"):
             for child in children:
                 self._check_statements(child)
             return
 
-        if name == "stmt" and children:
-            first = self._name(children[0])
+        if first == "stmt" and children:
+            first = children[0].get("name", "")
 
-            if first.startswith("LET ("):
-                variable = self._lexeme(children[1])
-                expression_type = self._expression_type(children[3])
-                self.variable_scopes[-1][variable] = expression_type
-                return
+        # LET declaration
+        if first.startswith("LET (") and len(children) >= 4:
+            variable_name = self._lexeme(children[1])
+            expression_type = self._expression_type(children[3])
 
-            if first.startswith("ID (") and len(children) >= 3:
-                variable = self._lexeme(children[0])
-                expression_type = self._expression_type(children[2])
+            self.variable_scopes[-1][variable_name] = expression_type
+            return
 
-                if not self._is_declared(variable):
-                    self._error(
-                        f"Variable '{variable}' is not declared.",
-                        self._line(children[0])
-                    )
-                    return
+        # Assignment
+        if first.startswith("ID (") and len(children) == 3:
+            variable_name = self._lexeme(children[0])
+            expression_type = self._expression_type(children[2])
 
-                old_type = self._lookup_type(variable)
+            declared_type = None
 
-                if (
-                    old_type != "unknown"
-                    and expression_type != "unknown"
-                    and expression_type != old_type
-                ):
-                    self._error(
-                        f"Cannot assign {expression_type} to variable "
-                        f"'{variable}' of type {old_type}.",
-                        self._line(node)
-                    )
+            for scope in reversed(self.variable_scopes):
+                if variable_name in scope:
+                    declared_type = scope[variable_name]
+                    break
 
-                return
+            if declared_type is None:
+                self._error(
+                    f"Variable '{variable_name}' is not declared.",
+                    self._line(node)
+                )
 
-            if first.startswith("IF ("):
-                condition = children[1]
-                self._check_condition(condition)
+            elif (
+                expression_type != "unknown"
+                and declared_type != expression_type
+            ):
+                self._error(
+                    f"Cannot assign {expression_type} to variable "
+                    f"'{variable_name}' of type {declared_type}.",
+                    self._line(node)
+                )
 
-                then_block = children[3]
-                self._check_block(then_block)
+            return
 
-                if len(children) == 7:
-                    otherwise_block = children[5]
-                    self._check_block(otherwise_block)
+        # Rule 7: KEEP condition
+        if first.startswith("KEEP (") and len(children) >= 4:
+            table_name = self._lexeme(children[1])
+            condition = children[3]
 
-                return
+            self._check_condition(condition, table_name)
+            return
+
+        # Rule 8: PLOT Y-axis must be numeric
+        if first.startswith("PLOT (") and len(children) == 6:
+            table_name = self._lexeme(children[2])
+            y_column_name = self._lexeme(children[3])
+
+            y_column = self.symbol_table.lookup_column(
+                table_name, y_column_name
+            )
+
+            if y_column and y_column.data_type != "number":
+                self._error(
+                    "PLOT requires a numeric Y-axis column.",
+                    self._line(node)
+                )
+
+            return
+
+        # Check expression inside SHOW
+        if first.startswith("SHOW (") and len(children) >= 2:
+            self._expression_type(children[1])
+            return
+
+        # IF statement
+        if first.startswith("IF (") and len(children) >= 4:
+            self._check_condition(children[1])
+            self._check_block(children[3])
+
+            if len(children) == 7:
+                self._check_block(children[5])
+
+            return
 
         for child in children:
             self._check_statements(child)
@@ -189,20 +261,14 @@ class TypeChecker:
         self.errors = []
         self.variable_scopes = [{}]
 
-        if not tree:
-            self._error("No parse tree was provided.")
-            return self.errors
-
         self._check_statements(tree)
 
-        return self.errors
+        return {
+            "success": len(self.errors) == 0,
+            "errors": self.errors
+        }
 
 
 def check_types(tree, symbol_table):
     checker = TypeChecker(symbol_table)
-    errors = checker.check(tree)
-
-    return {
-        "success": not errors,
-        "errors": errors
-    }
+    return checker.check(tree)
